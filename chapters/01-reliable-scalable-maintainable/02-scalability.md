@@ -178,15 +178,216 @@ The mean hides the fact that 1% of requests took five seconds. Here even P99 hid
 
 High percentiles help analyze tail latency and the consistency of users' experience. Use client-side measurements when evaluating user-facing responsiveness, and compare percentiles over a defined period and workload.
 
+## Tail latency amplification
+
+When a request depends on several independent downstream calls run in parallel, and all responses are required, the slowest call determines the earliest possible completion time.
+
+| Dashboard dependency | Response time |
+| --- | ---: |
+| Profile | 20 ms |
+| Accounts | 35 ms |
+| Settings | 15 ms |
+| History | 850 ms |
+
+The combined response takes at least 850 ms, excluding orchestration and network overhead. Sequential dependencies may instead add their durations.
+
+If each call independently has a 1% chance of being slow relative to a defined threshold, the probability that at least one of N calls is slow is:
+
+```text
+P(at least one slow call) = 1 - (1 - 0.01)^N
+```
+
+| Parallel dependencies | Probability of at least one slow response |
+| ---: | ---: |
+| 1 | 1.0% |
+| 5 | 4.9% |
+| 10 | 9.6% |
+| 50 | 39.5% |
+| 100 | 63.4% |
+
+Independence is an illustrative assumption, not a guarantee: shared databases, networks and resource pools can correlate failures and slowdowns. Measure the end-to-end request distribution; averaging individual service P99 values does not produce the overall P99. Also account for timeouts and failures rather than measuring only successful requests.
+
+### Loading strategies: a practical UI example
+
+Fetching data and deciding when to render are separate decisions.
+
+| Strategy | Initial user experience | Resource trade-off |
+| --- | --- | --- |
+| Eager, blocking rendering | Wait for every required request | Preloads data that may never be viewed |
+| Lazy loading | Fetch only the current tab | Later tabs may require another wait |
+| Eager, progressive rendering | Render components as their data arrives | Background requests may still be unnecessary |
+| Selective prefetching | Prioritize current content, anticipate likely next actions | Requires prediction and bounded background work |
+
+For 10,000 page visits with five tabs, one request per tab and only the first tab viewed, eager loading would issue 50,000 requests versus 10,000 with lazy loading. That is 40,000 avoided requests under these assumptions.
+
+Use independent loading and error states for optional components; do not render misleading or incomplete results when correctness requires all dependencies. Better perceived performance and reduced backend work are related but distinct goals.
+
+## Vertical vs. horizontal scaling
+
+| | Vertical (scale up) | Horizontal (scale out) |
+| --- | --- | --- |
+| Approach | Increase CPU, memory or other capacity per instance | Add instances and distribute work |
+| Advantages | Often simpler to implement | Can expand capacity and improve fault tolerance |
+| Limitations | Hardware limits; resizing may require downtime | Coordination, state sharing and operational complexity |
+| Typical examples | Larger database VM | API replicas behind a load balancer |
+
+An application handling 1,000 requests/sec per server might ideally handle 3,000 with three identical instances, but this assumes evenly distributed traffic, sufficient downstream capacity and no additional coordination overhead. Real scaling is rarely perfectly linear.
+
+### Stateful and stateless application servers
+
+A session stored only in Server A's memory is unavailable when a load balancer routes the next request to Server B. Externalizing session state lets any instance serve the request.
+
+```mermaid
+flowchart TD
+    C[Client] --> LB[Load balancer]
+    LB --> A[API instance A]
+    LB --> B[API instance B]
+    LB --> D[API instance C]
+    A --> S[Shared session store]
+    B --> S
+    D --> S
+```
+
+| Option | Trade-off |
+| --- | --- |
+| Sticky sessions | Simple affinity, but instance failure can lose access to local sessions and traffic can become uneven |
+| Shared session store (e.g., Redis) | Flexible routing, but introduces network latency, availability, security and durability requirements |
+| Signed self-contained tokens | Can avoid a session lookup for some requests; expiration, revocation and stale authorization claims require careful design |
+
+Stateless in this context means application instances do not depend on local durable user/session state between requests. It does not mean the whole system has no state.
+
+A shared session store is not necessarily a cache: if it holds the authoritative session, eviction or data loss may log users out. Plan for its own failure modes, access controls and recovery. Redis internals and security deserve a separate study.
+
+## Elasticity and autoscaling
+
+- **Scalability:** ability to accommodate workload growth while meeting performance requirements.
+- **Elasticity:** ability to expand and contract allocated capacity as demand changes.
+- **Autoscaling:** automated adjustment of capacity using configured policies.
+
+Elasticity can be achieved manually or automatically. Autoscaling is one mechanism for achieving it, subject to provisioning time, quotas, resource availability and configured limits.
+
+```mermaid
+flowchart TD
+    M[Monitoring metrics] --> A[Autoscaler evaluates policy]
+    A --> P[Provision or remove capacity]
+    P --> H[Readiness checks for new instances]
+    H --> L[Load balancer routes traffic to ready instances]
+    L --> M
+```
+
+When scaling in, stop routing new requests to retiring instances and drain in-flight requests or workers before termination where possible.
+
+### Target tracking example
+
+Three identical servers operate at 90% average CPU utilization, with a target of 60%.
+
+```text
+desired instances = ceil(current instances × current utilization / target utilization)
+                  = ceil(3 × 90 / 60)
+                  = 5
+```
+
+If demand stays constant and CPU scales proportionally, five servers would operate at about 54% average utilization. Actual controllers vary and also account for unavailable metrics, instance readiness, stabilization, and min/max limits.
+
+### Choosing scaling signals
+
+| Signal | Example |
+| --- | --- |
+| CPU utilization | CPU-bound API |
+| Request rate or concurrency | HTTP service with predictable per-request cost |
+| Queue depth and message age | Asynchronous workers consuming a queue |
+| Memory pressure | Memory-intensive workload |
+| P95/P99 response time | User-facing performance degradation requiring diagnosis |
+
+A metric may indicate a symptom rather than the root cause. Latency caused by a saturated database may worsen if the API tier adds more database connections.
+
+### Preventing scaling oscillation
+
+Scaling policies need boundaries and time-based safeguards. A single threshold that repeatedly triggers scale-out and scale-in as demand fluctuates can cause scaling flapping (thrashing).
+
+Example policy, not a universal recommendation:
+
+| Setting | Illustrative value |
+| --- | --- |
+| Scale out | CPU above 75% for 2 minutes |
+| Scale in | CPU below 30% for 10 minutes |
+| Minimum instances | 2 |
+| Maximum instances | 20 |
+
+Separate thresholds create a dead band (hysteresis). A cooldown limits repeated scaling actions while changes take effect; stabilization windows smooth recent recommendations or observations. Specific behavior varies by platform. Scale-in is often more conservative to avoid removing capacity during brief dips.
+
+### Scaling strategies
+
+- Threshold-based: act on configured thresholds.
+- Target tracking: adjust capacity toward a desired metric value.
+- Scheduled: prepare for known demand patterns.
+- Predictive: forecast future demand and provision ahead of time.
+- Event-driven: scale based on incoming work, such as queue backlog.
+
+Autoscaling is not instant. New instances may need startup, configuration, connections, cache warming and readiness checks. Keep headroom for bursts, use bounded queues or backpressure for work that can wait, and shed excess requests when needed. Rate limiting, timeouts and graceful degradation may protect the service while additional capacity starts.
+
+### Scale the actual bottleneck
+
+Adding API replicas cannot automatically increase shared database throughput. It can increase connection pressure and make contention worse. Measure the constrained resource, limit concurrency, and consider query optimization, pooling, caching, batching or database scaling according to the workload.
+
+## Economic denial of service (EDoS): a practical security extension
+
+Demand metrics can be accurate while the underlying workload is illegitimate. An autoscaler may respond to abusive traffic as designed and increase costs even though the application remains available.
+
+DDoS primarily threatens availability; economic denial of service (also called economic denial of sustainability) emphasizes the financial burden. These objectives may overlap.
+
+Illustrative compute-only costs at $0.20 per instance-hour:
+
+| Instances | Hourly cost | Cost for 24 hours at that capacity |
+| ---: | ---: | ---: |
+| 5 | $1 | $24 |
+| 100 | $20 | $480 |
+
+Other costs may include database requests, bandwidth, function invocations, storage, third-party APIs and telemetry.
+
+### Defense in depth
+
+```mermaid
+flowchart TD
+    T[Incoming traffic] --> W[Edge protection and WAF]
+    W --> R[Gateway: quotas and rate limits]
+    R --> L[Load balancer]
+    L --> A[Application instances]
+    A --> D[Downstream dependencies]
+```
+
+| Control | Goal |
+| --- | --- |
+| Edge protection and WAF | Filter suspicious requests early |
+| Authentication, authorization, per-user or tenant quotas | Restrict access and bound resource consumption |
+| Rate and concurrency limits | Protect expensive paths and shared resources |
+| CDN and appropriate caching | Reduce unnecessary origin work |
+| Scaling limits and downstream capacity limits | Prevent unrestricted resource growth |
+| Load shedding and bounded queues | Keep essential work available during overload |
+| Cost monitoring and budget alerts | Detect abnormal resource usage and spending |
+
+Budget alerts are not necessarily hard spending caps. Capacity limits can protect costs but may reject legitimate requests during a surge. Traffic filtering introduces false positives (blocking legitimate users) and false negatives (allowing abuse).
+
+A traffic spike alone does not prove malicious intent. Legitimate traffic can surge during a sale or major event. Combine resource controls with monitoring and business context rather than blindly trusting or rejecting all demand.
+
 ## Takeaway
 
 Measure demand and performance separately. Identify the bottleneck, then decide whether to add capacity, reduce unnecessary work or redistribute computation. Optimize for meaningful user-facing performance objectives rather than averages alone.
 
-## Remaining topics
+A scalable system is not one that accepts unlimited work. It adapts to legitimate demand within correctness, reliability, security and cost constraints. Every new dependency introduces another failure mode to consider.
 
-- Tail latency amplification and measurement pitfalls
-- Vertical vs. horizontal scaling
-- Elasticity, stateful vs. stateless services and scaling trade-offs
+## Review questions
+
+1. Why can a single slow dependency dominate the response time of a dashboard?
+2. How does lazy loading differ from progressive rendering, and when is prefetching worthwhile?
+3. Why can a locally stored session become a problem when adding application replicas?
+4. How do scalability, elasticity and autoscaling differ?
+5. Why use separate scale-in and scale-out thresholds?
+6. What protects a service during a traffic spike while new instances start?
+7. Why might adding API replicas worsen database performance?
+8. Why is a high-volume traffic increase not necessarily evidence of an attack?
+9. How could autoscaling increase costs even if availability remains high?
+10. Why is a budget alert not equivalent to a hard resource limit?
 
 ## References
 
